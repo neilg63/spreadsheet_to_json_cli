@@ -190,11 +190,13 @@ pub struct Args {
 
   #[clap(
     short = 'X', long = "exclude-null", value_parser, default_value_t = false,
-    help = "Drop any key whose value is JSON null from the output, instead of \"key\": null",
-    long_help = "Drop any key whose value is JSON null from the output, recursively through \
-      nested objects/arrays too, instead of emitting \"key\": null. Only ever targets \
-      genuine null -- an empty string is a different, deliberate value and is left alone. \
-      Off by default; existing output is unchanged unless this is set."
+    help = "Drop the keys of empty cells (null or empty text) from the output",
+    long_help = "Drop any key whose cell was empty from the output, recursively through \
+      nested objects/arrays too, instead of emitting \"key\": null or \"key\": \"\". \
+      Empty means JSON null (nothing there, or nothing readable as the column's format) \
+      or an empty string, which is what an empty text cell reads as. A string of spaces, \
+      0 and false are values and are kept. Off by default; existing output is unchanged \
+      unless this is set."
   ) ]
   pub exclude_null: bool,
 
