@@ -65,9 +65,9 @@ async fn main() -> ExitCode {
     peek_opts.max = Some(0);
     match process_spreadsheet_immediate(&peek_opts).await {
       Ok(result) => {
-        for (source, target, format) in &pending.key_patterns {
+        for (source, target, format, empty_output) in &pending.key_patterns {
           match key_pattern::expand_pattern_entry(source, target, format, &result.keys) {
-            Some(expanded) => opts.rows.columns.extend(expanded),
+            Some(expanded) => opts.rows.columns.extend(expanded.into_iter().map(|col| col.set_empty_output(*empty_output))),
             None => {
               let msg = format!(
                 "invalid --keys entry '{}:{}': not a recognised placeholder pattern (see --help for the supported shapes)",

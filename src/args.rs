@@ -4,7 +4,7 @@ use clap::Parser;
 use spreadsheet_to_json::heck::ToSnakeCase;
 use spreadsheet_to_json::serde_json::{Number, Value};
 use spreadsheet_to_json::FieldNameMode;
-use spreadsheet_to_json::{is_truthy::*, options::{Column, DateTimeMode, OptionSet}, Format, ReadMode};
+use spreadsheet_to_json::{is_truthy::*, options::{Column, DateTimeMode, EmptyOutput, OptionSet}, Format, ReadMode};
 use simple_string_patterns::{SimpleMatch, StripCharacters};
 use to_segments::ToSegments;
 
@@ -134,7 +134,7 @@ pub struct Args {
 
   #[clap(
     short = 'k', long, value_parser, allow_hyphen_values = true,
-    help = "Column overrides: source_key[:new_key][|format[|default]], comma-separated; a leading \"-\" (e.g. \"-colour\") suppresses that column instead",
+    help = "Column overrides: source_key[:new_key][|format[|default]], comma-separated; \"[skip]\", \"[omit]\" or \"[keep]\" as the default say what to do where the column is empty; a leading \"-\" (e.g. \"-colour\") suppresses that column instead",
     long_help = "Comma-separated list of column overrides, each in the form \
       source_key[:new_key][|format[|default]]. source_key is matched against the column's \
       natural (auto-detected, snake_cased) header key wherever that column actually is, so \
@@ -142,7 +142,13 @@ pub struct Args {
       silently ignored. Omit :new_key to change only the format/default and keep the \
       natural name. Examples: \"start_date|date\" casts start_date to a date; \
       \"start_date:start|date\" also renames it to start; \"a:b|int,c:d|text\" mixes \
-      multiple overrides in one value. An entry starting with \"-\" suppresses that \
+      multiple overrides in one value. Three words in square brackets go where the \
+      default goes, to say what happens where the column is empty in place of filling \
+      it: \"[skip]\" leaves the column out of the row (\"max_height|d6|[skip]\" writes \
+      max_height only where the cell holds a number, \"code|text|[skip]\" only where it \
+      holds text); \"[omit]\" leaves it out only where it is null after conversion, so \
+      an empty string stays; \"[keep]\" writes it even where -X/--exclude-null would \
+      drop it. -X also passes by any column that has a default. An entry starting with \"-\" suppresses that \
       column outright, e.g. \"-colour\" (matched against the natural header key, or the \
       A1 letter/R1C1 number in --a1/--r1c1 mode -- \"-d\" or \"-4\"); \
       multiple suppressions can be comma-separated with everything else, e.g. \
@@ -195,7 +201,8 @@ pub struct Args {
       nested objects/arrays too, instead of emitting \"key\": null or \"key\": \"\". \
       Empty means JSON null (nothing there, or nothing readable as the column's format) \
       or an empty string, which is what an empty text cell reads as. A string of spaces, \
-      0 and false are values and are kept. Off by default; existing output is unchanged \
+      0 and false are values and are kept. A column given a default in --keys, or marked \
+      \"[keep]\" there, is always written. Off by default; existing output is unchanged \
       unless this is set."
   ) ]
   pub exclude_null: bool,
@@ -302,7 +309,23 @@ pub struct Args {
 /// actual column headers, which from_args (synchronous, no file access) doesn't have.
 /// Returned alongside the OptionSet for the caller to expand once it does (see
 /// key_pattern::expand_pattern_entry), after a header-only read.
-pub type PendingKeyPattern = (String, String, Format);
+pub type PendingKeyPattern = (String, String, Format, EmptyOutput);
+
+/// What a --keys entry's default slot says to do where the column is empty, in place of
+/// a value to fill it with: `"max_height|d6|[skip]"`. `None` when the slot holds an
+/// ordinary default, or nothing.
+///
+/// - `[skip]`: leave the column out where it holds no value of its type
+/// - `[omit]`: leave it out only where it is null after conversion
+/// - `[keep]`: write it even where -X/--exclude-null would drop it
+fn empty_output_of(slot: Option<&String>) -> Option<EmptyOutput> {
+    match slot?.trim().to_lowercase().as_str() {
+        "[skip]" => Some(EmptyOutput::Skip),
+        "[omit]" => Some(EmptyOutput::OmitNull),
+        "[keep]" => Some(EmptyOutput::Keep),
+        _ => None,
+    }
+}
 
 /// A raw "-identifier" from --keys ("colname", "d", "4") -- like PendingKeyPattern,
 /// can't resolve into a real Column (KeySegment::Excluded) until the real headers are
@@ -373,7 +396,7 @@ impl FromArgs for OptionSet {
     // The key mapping (source_key[:new_key]) and the datatype override (format[|default])
     // are separated by "|", e.g. "weight_kg:weight|int" or "weight_kg|int" (no rename).
     let mut columns: Vec<Column> = vec![];
-    let mut pending_key_patterns: Vec<(String, String, Format)> = vec![];
+    let mut pending_key_patterns: Vec<PendingKeyPattern> = vec![];
     let mut pending_suppressions: Vec<String> = vec![];
     if let Some(k_string) = args.keys.clone() {
       let split_parts = split_top_level(&k_string, ',');
@@ -414,7 +437,7 @@ impl FromArgs for OptionSet {
           let fmt = pipe_parts.get(1)
             .map(|s| Format::from_str(s).unwrap_or(Format::Auto))
             .unwrap_or(Format::Auto);
-          pending_key_patterns.push((raw_source.to_string(), raw_target.to_string(), fmt));
+          pending_key_patterns.push((raw_source.to_string(), raw_target.to_string(), fmt, empty_output_of(pipe_parts.get(2)).unwrap_or_default()));
           continue;
         }
         let source_key = Some(raw_source.to_snake_case()).filter(|s| !s.is_empty());
@@ -428,8 +451,11 @@ impl FromArgs for OptionSet {
         let fmt = pipe_parts.get(1)
           .map(|s| Format::from_str(s).unwrap_or(Format::Auto))
           .unwrap_or(Format::Auto);
+        // "[skip]", "[omit]" or "[keep]" in the default slot say what to do where the
+        // column is empty, in place of a value to fall back on
+        let empty_output = empty_output_of(pipe_parts.get(2));
         let mut default_val = None;
-        if let Some(def_val) = pipe_parts.get(2).filter(|s| !s.is_empty()) {
+        if let Some(def_val) = pipe_parts.get(2).filter(|s| !s.is_empty() && empty_output.is_none()) {
           default_val = match fmt {
             Format::Integer => {
               let parsed = i128::from_str(def_val).map_err(|_| {
@@ -447,7 +473,7 @@ impl FromArgs for OptionSet {
           };
         }
 
-        columns.push(Column::from_source_key_with_format(&source_key, new_key.as_deref(), fmt, default_val, DateTimeMode::Full, false));
+        columns.push(Column::from_source_key_with_format(&source_key, new_key.as_deref(), fmt, default_val, DateTimeMode::Full, false).set_empty_output(empty_output.unwrap_or_default()));
       }
     }
 

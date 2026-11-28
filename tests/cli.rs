@@ -1219,6 +1219,59 @@ fn without_exclude_null_flag_null_keys_are_still_emitted() {
 }
 
 #[test]
+fn skip_in_the_default_slot_leaves_a_column_out_where_it_is_empty() {
+    let path = write_csv(
+        "keys_skip.csv",
+        "title,code,max_height,qty\nA,x1,1.23456789,5\nB,,n/a,\nC,x3,0,0\n",
+    );
+    // no -X: only the two columns marked [skip] are left out, and each by its own type
+    let out = run(&["-jr", "-k", "code|text|[skip],max_height|d6|[skip],qty|int", path.to_str().unwrap()]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let v = parse_json(&stdout(&out));
+    assert_eq!(v[0], serde_json::json!({"title": "A", "code": "x1", "max_height": 1.234568, "qty": 5}));
+    // blank text goes, and so does a number column holding "n/a"; qty was not marked
+    assert_eq!(v[1].get("code"), None);
+    assert_eq!(v[1].get("max_height"), None);
+    assert!(v[1].get("qty").is_some());
+    // zero is a number
+    assert_eq!(v[2], serde_json::json!({"title": "C", "code": "x3", "max_height": 0.0, "qty": 0}));
+}
+
+#[test]
+fn keep_and_a_default_hold_a_column_against_exclude_null() {
+    let path = write_csv("keys_keep.csv", "title,code,qty,notes,status\nA,,,,maybe\n");
+    let out = run(&["-jrX", "-k", "code|text|[keep],qty|int|0,status|truthy|[keep]", path.to_str().unwrap()]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let v = parse_json(&stdout(&out));
+    // text is kept as an empty string, so code.length can be read
+    assert_eq!(v[0]["code"], serde_json::json!(""));
+    assert_eq!(v[0]["status"], serde_json::json!(null));
+    assert_eq!(v[0]["qty"], serde_json::json!(0));
+    // notes has no override: -X drops it
+    assert_eq!(v[0].get("notes"), None);
+}
+
+#[test]
+fn omit_in_the_default_slot_leaves_out_null_but_not_an_empty_string() {
+    let path = write_csv("keys_omit.csv", "title,code,status\nA,,maybe\n");
+    let out = run(&["-jr", "-k", "code|text|[omit],status|truthy|[omit]", path.to_str().unwrap()]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let v = parse_json(&stdout(&out));
+    assert_eq!(v[0], serde_json::json!({"title": "A", "code": ""}));
+}
+
+#[test]
+fn skip_applies_to_every_column_of_a_placeholder_pattern() {
+    let path = write_csv("keys_skip_pattern.csv", "title,sales_de,sales_fr\nA,10,\nB,,\n");
+    let out = run(&["-jr", "-k", "sales_{cc}:sales.{cc}|int|[skip]", path.to_str().unwrap()]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let v = parse_json(&stdout(&out));
+    assert_eq!(v[0], serde_json::json!({"title": "A", "sales": {"de": 10}}));
+    // nothing to hold: the object is not started
+    assert_eq!(v[1], serde_json::json!({"title": "B"}));
+}
+
+#[test]
 fn keys_pattern_object_nests_by_captured_string_key() {
     let path = write_csv(
         "keys_pattern_object.csv",
