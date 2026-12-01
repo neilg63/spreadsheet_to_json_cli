@@ -54,6 +54,31 @@ spread-cli wide-report.xlsx -R --keys "c01:first_name,c27:region"
 
 ## Column mapping patterns (`--keys`) <a id="column-mapping-patterns-keys"></a>
 
+### Nesting named columns (`old:a.b`) <a id="nesting-named-columns"></a>
+
+A rename target containing dots nests the value under an object path instead of
+flattening it. Sibling columns that share a prefix merge into the same object:
+
+```
+spread-cli loc.csv -rj --keys "lat:geo.lat,lng:geo.lng"
+```
+
+```
+name,lat,lng
+Littleton,53.1,-1.9
+```
+
+```json
+[{"name": "Littleton", "geo": {"lat": 53.1, "lng": -1.9}}]
+```
+
+Paths can go any depth (`lat:place.geo.lat`), each segment is snake_cased like an
+ordinary rename, and the usual `|format[|default]` suffix still applies
+(`lat:geo.lat|float`). The nested field is addressable by the same path in
+`--filter` (`"geo.lat > 52"`) and `--skip-cols` (`geo.lng`), and is listed by its
+full path in the `fields` metadata. An empty segment (`geo.`, `.lat`, `geo..lat`) is
+an error.
+
 Beyond simple renames (`--keys "old:new"`), `--keys` understands three placeholder
 patterns for merging a run of similarly-named columns into one nested field --
 handy for spreadsheets that spread one logical field across several columns
@@ -273,6 +298,7 @@ spread-cli products.csv -rj --keys "size_{x}:size.{x}" --filter "size.width < 10
   - `--keys "start_date|date"` casts `start_date` to a date, keeping its name
   - `--keys "start_date:start|date"` also renames it to `start`
   - `--keys "start_date:start|date,total_price:total"` mixes several overrides in one value
+  - `--keys "lat:geo.lat,lng:geo.lng"` nests both columns into one `geo` object -- see [Nesting named columns](#nesting-named-columns)
   - `date` is one of several date/time format codes -- see the table under `--date-only` below
   - three words in square brackets go where the default goes, to say what happens where the column is empty in place of filling it:
     - `--keys "max_height|d6|[skip]"` leaves `max_height` out of any row where the cell is not a number, and `--keys "code|text|[skip]"` leaves `code` out where it is blank. What counts as empty follows the format: a number or true/false column is empty unless the cell reads as one (blank and `n/a` alike), any other column when it is null or an empty string

@@ -3,7 +3,7 @@ use std::str::FromStr;
 use clap::Parser;
 use spreadsheet_to_json::heck::ToSnakeCase;
 use spreadsheet_to_json::serde_json::{Number, Value};
-use spreadsheet_to_json::FieldNameMode;
+use spreadsheet_to_json::{FieldNameMode, KeySegment};
 use spreadsheet_to_json::{is_truthy::*, options::{Column, DateTimeMode, EmptyOutput, OptionSet}, Format, ReadMode};
 use simple_string_patterns::{SimpleMatch, StripCharacters};
 use to_segments::ToSegments;
@@ -148,7 +148,9 @@ pub struct Args {
       max_height only where the cell holds a number, \"code|text|[skip]\" only where it \
       holds text); \"[omit]\" leaves it out only where it is null after conversion, so \
       an empty string stays; \"[keep]\" writes it even where -X/--exclude-null would \
-      drop it. -X also passes by any column that has a default. An entry starting with \"-\" suppresses that \
+      drop it. -X also passes by any column that has a default. A dotted new_key nests the value, e.g. \
+      \"lat:geo.lat,lng:geo.lng\" yields {\"geo\": {\"lat\": ..., \"lng\": ...}}. \
+      An entry starting with \"-\" suppresses that \
       column outright, e.g. \"-colour\" (matched against the natural header key, or the \
       A1 letter/R1C1 number in --a1/--r1c1 mode -- \"-d\" or \"-4\"); \
       multiple suppressions can be comma-separated with everything else, e.g. \
@@ -444,9 +446,21 @@ impl FromArgs for OptionSet {
         let Some(source_key) = source_key else {
           continue;
         };
-        let new_key = key_sub_parts.get(1)
+        let raw_target = key_sub_parts.get(1)
           .map(|s| s.trim())
-          .filter(|s| !s.is_empty())
+          .filter(|s| !s.is_empty());
+        // A dotted target ("lat:geo.lat") nests the value under an object path rather
+        // than being snake_cased flat into "geo_lat"; sibling columns sharing a prefix
+        // ("lng:geo.lng") merge into the same object. Each segment is snake_cased like
+        // an ordinary rename.
+        let nested_key = match raw_target.filter(|t| t.contains('.')) {
+          Some(path) => Some(KeySegment::from_dot_path_with(path, |s| s.to_snake_case()).ok_or_else(|| {
+            format!("invalid --keys entry '{}': '{}' is not a valid nested path (expected e.g. \"geo.lat\")", ck, path)
+          })?),
+          None => None,
+        };
+        let new_key = raw_target
+          .filter(|_| nested_key.is_none())
           .map(|s| s.to_snake_case());
         let fmt = pipe_parts.get(1)
           .map(|s| Format::from_str(s).unwrap_or(Format::Auto))
@@ -473,7 +487,11 @@ impl FromArgs for OptionSet {
           };
         }
 
-        columns.push(Column::from_source_key_with_format(&source_key, new_key.as_deref(), fmt, default_val, DateTimeMode::Full, false).set_empty_output(empty_output.unwrap_or_default()));
+        let mut column = Column::from_source_key_with_format(&source_key, new_key.as_deref(), fmt, default_val, DateTimeMode::Full, false).set_empty_output(empty_output.unwrap_or_default());
+        if nested_key.is_some() {
+          column.key = nested_key;
+        }
+        columns.push(column);
       }
     }
 

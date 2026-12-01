@@ -1127,6 +1127,49 @@ fn write_csv(filename: &str, content: &str) -> PathBuf {
     path
 }
 
+// --- --keys dotted targets (nested objects) ---
+
+#[test]
+fn keys_dotted_target_nests_sibling_columns_in_one_object() {
+    let path = write_csv("keys_dotted_geo.csv", "name,lat,lng\nLittleton,53.1,-1.9\n");
+    let out = run(&["-jr", "--keys", "lat: geo.lat, lng: geo.lng", path.to_str().unwrap()]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let v = parse_json(&stdout(&out));
+    assert_eq!(v[0], serde_json::json!({"name": "Littleton", "geo": {"lat": 53.1, "lng": -1.9}}));
+}
+
+#[test]
+fn keys_dotted_target_supports_deeper_paths_formats_and_snake_cases_segments() {
+    let path = write_csv("keys_dotted_deep.csv", "name,lat,lng\nLittleton,53.1,-1.9\n");
+    let out = run(&["-jr", "--keys", "lat:Place.Geo.Lat|int,lng:place.geo.lng,name:place.label", path.to_str().unwrap()]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let v = parse_json(&stdout(&out));
+    assert_eq!(v[0], serde_json::json!({"place": {"geo": {"lat": 53, "lng": -1.9}, "label": "Littleton"}}));
+}
+
+#[test]
+fn keys_dotted_target_is_filterable_and_listed_by_full_path() {
+    let path = write_csv("keys_dotted_filter.csv", "name,lat,lng\nLittleton,53.1,-1.9\nSouthville,50.2,-1.1\n");
+    let out = run(&["-jr", "--keys", "lat:geo.lat,lng:geo.lng", "--filter", "geo.lat > 52", path.to_str().unwrap()]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let v = parse_json(&stdout(&out));
+    assert_eq!(v, serde_json::json!([{"name": "Littleton", "geo": {"lat": 53.1, "lng": -1.9}}]));
+
+    let out = run(&["-j", "--keys", "lat:geo.lat,lng:geo.lng", path.to_str().unwrap()]);
+    let v = parse_json(&stdout(&out));
+    assert_eq!(v["fields"], serde_json::json!(["name", "geo.lat", "geo.lng"]));
+}
+
+#[test]
+fn keys_dotted_target_with_empty_segment_reports_error() {
+    let path = write_csv("keys_dotted_bad.csv", "name,lat,lng\nLittleton,53.1,-1.9\n");
+    for bad in ["lat:geo.", "lat:.lat", "lat:geo..lat"] {
+        let out = run(&["-jr", "--keys", bad, path.to_str().unwrap()]);
+        assert!(!out.status.success(), "{bad} should fail");
+        assert!(stderr(&out).contains("not a valid nested path") || stdout(&out).contains("not a valid nested path"), "{bad}: {}", stderr(&out));
+    }
+}
+
 #[test]
 fn keys_pattern_plain_array_merges_sequential_columns() {
     let path = write_csv(

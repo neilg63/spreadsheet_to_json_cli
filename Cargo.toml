@@ -14,7 +14,7 @@ exclude = ["tests/fixtures/*"]
 [dependencies]
 clap = { version = "4.6", features = ["env", "derive"] }
 dotenv = { version = "^0.15.0", features = ["clap", "cli"] }
-spreadsheet-to-json = "^0.5.3"
+spreadsheet-to-json = "^0.5.4"
 to_segments = "0.1"
 simple-string-patterns = "0.4"
 enclose-strings = { version = "0.3.0", features = ["extract"] }
