@@ -1,0 +1,171 @@
+From 3ffe0df349898dc46e0320e3c8e5661b1ef971c2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 00:51:50 +0000
+Subject: [PATCH] Add KeySegment::from_dot_path and list nested columns by full
+ path
+
+KeySegment::from_dot_path(_with) parses "geo.lat" into Object(geo, Simple(lat)) so
+sibling columns merge into one nested object. KeySegment::to_path is its inverse and is
+now used for header/field listings and Column::key_name, so nested siblings show as
+geo.lat / geo.lng rather than a de-duplicated geo / geo_03.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CnKZNBCadKf7ziSok2oaZ5
+---
+ Cargo.lock         |  2 +-
+ Cargo.toml         |  2 +-
+ src/headers.rs     |  2 +-
+ src/key_segment.rs | 72 ++++++++++++++++++++++++++++++++++++++++++++++
+ src/options.rs     |  6 ++--
+ 5 files changed, 78 insertions(+), 6 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index cffe9b9..a03e246 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -628,7 +628,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "spreadsheet-to-json"
+-version = "0.5.3"
++version = "0.5.4"
+ dependencies = [
+  "alphanumeric",
+  "calamine",
+diff --git a/Cargo.toml b/Cargo.toml
+index 58f05fc..0d14d05 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -2,7 +2,7 @@
+ name = "spreadsheet-to-json"
+ description = "Asynchronous conversion of Excel and OpenDocument spreadsheets as well as CSV and TSV files to JSON or JSONL"
+ repository = "https://github.com/neilg63/spreadsheet_to_json"
+-version = "0.5.3"
++version = "0.5.4"
+ edition = "2021"
+ categories = ["data-structures", "parsing", "text-processing"]
+ license = "MIT"
+diff --git a/src/headers.rs b/src/headers.rs
+index b06724a..6854a6f 100644
+--- a/src/headers.rs
++++ b/src/headers.rs
+@@ -68,7 +68,7 @@ pub fn build_header_keys(
+         if let Some(col) = columns.get(h_index) {
+             // only apply override if key is not empty
+             if let Some(segment) = &col.key {
+-                let k_str = segment.to_string();
++                let k_str = segment.to_path();
+                 let h_key = if headers.contains(&k_str) {
+                     to_padded_col_suffix(&k_str, h_index, num_cols)
+                 } else {
+diff --git a/src/key_segment.rs b/src/key_segment.rs
+index 9a59bec..639b7e4 100644
+--- a/src/key_segment.rs
++++ b/src/key_segment.rs
+@@ -136,6 +136,49 @@ impl KeySegment {
+             _ => None,
+         }
+     }
++
++    /// Parses a dot-separated output path such as `"geo.lat"` into a chain of `Object`
++    /// segments ending in a `Simple` key, i.e. `Object("geo", Simple("lat"))`, so that
++    /// sibling columns sharing a prefix (`geo.lat`, `geo.lng`) merge into one nested
++    /// object. A path with no dot yields a plain `Simple` key. Each segment is trimmed
++    /// and passed through `normalize` (e.g. `to_snake_case`, or the identity), so callers
++    /// decide whether nested names follow their own key-casing rules. Returns `None` for
++    /// an empty path or one with an empty segment (`"geo."`, `".lat"`, `"geo..lat"`).
++    pub fn from_dot_path_with<F: Fn(&str) -> String>(path: &str, normalize: F) -> Option<Self> {
++        let parts = path
++            .split('.')
++            .map(|p| normalize(p.trim()))
++            .collect::<Vec<String>>();
++        if parts.iter().any(|p| p.is_empty()) {
++            return None;
++        }
++        let (last, parents) = parts.split_last()?;
++        let mut segment = KeySegment::Simple(Arc::from(last.as_str()));
++        for parent in parents.iter().rev() {
++            segment = KeySegment::Object(Arc::from(parent.as_str()), Arc::new(segment));
++        }
++        Some(segment)
++    }
++
++    /// The dot-separated path through any leading `Object` levels, e.g. `"geo.lat"` for
++    /// `Object("geo", Simple("lat"))` -- the inverse of `from_dot_path`. Unlike `Display`
++    /// (outermost name only), this distinguishes sibling columns nested under the same
++    /// object, so it is what header/field listings use. Below the `Object` levels, any
++    /// other segment contributes its `Display` name.
++    pub fn to_path(&self) -> String {
++        match self {
++            KeySegment::Object(key, next) => {
++                let rest = next.to_path();
++                if rest.is_empty() { key.to_string() } else { format!("{}.{}", key, rest) }
++            }
++            other => other.to_string(),
++        }
++    }
++
++    /// `from_dot_path_with` keeping each trimmed segment as written.
++    pub fn from_dot_path(path: &str) -> Option<Self> {
++        Self::from_dot_path_with(path, |s| s.to_string())
++    }
+ }
+ 
+ impl std::fmt::Display for KeySegment {
+@@ -270,6 +313,35 @@ mod tests {
+         assert_eq!(Identifier::from_json(&serde_json::json!(null)), None);
+     }
+ 
++    #[test]
++    fn test_from_dot_path_builds_nested_object_chain() {
++        match KeySegment::from_dot_path("geo.lat") {
++            Some(KeySegment::Object(k, next)) => {
++                assert_eq!(&*k, "geo");
++                assert!(matches!(&*next, KeySegment::Simple(leaf) if &**leaf == "lat"));
++            }
++            other => panic!("expected Object(geo, Simple(lat)), got {:?}", other),
++        }
++        assert_eq!(KeySegment::from_dot_path("a.b.c").unwrap().to_path(), "a.b.c");
++        assert!(matches!(KeySegment::from_dot_path("name"), Some(KeySegment::Simple(k)) if &*k == "name"));
++        assert!(matches!(KeySegment::from_dot_path(" a . b . c "), Some(KeySegment::Object(k, _)) if &*k == "a"));
++        for bad in ["", "geo.", ".lat", "geo..lat"] {
++            assert!(KeySegment::from_dot_path(bad).is_none(), "{bad:?} should be rejected");
++        }
++    }
++
++    #[test]
++    fn test_from_dot_path_siblings_merge_into_one_object() {
++        let mut row = Map::new();
++        insert_key_segment(&mut row, &KeySegment::Simple(Arc::from("name")), serde_json::json!("Littleton"));
++        insert_key_segment(&mut row, &KeySegment::from_dot_path("geo.lat").unwrap(), serde_json::json!(53.1));
++        insert_key_segment(&mut row, &KeySegment::from_dot_path("geo.lng").unwrap(), serde_json::json!(-1.9));
++        assert_eq!(
++            Value::Object(row),
++            serde_json::json!({"name": "Littleton", "geo": {"lat": 53.1, "lng": -1.9}})
++        );
++    }
++
+     #[test]
+     fn test_key_segment_from_json_plain_string_is_simple_shorthand() {
+         assert!(matches!(KeySegment::from_json(&serde_json::json!("weight")), Some(KeySegment::Simple(k)) if &*k == "weight"));
+diff --git a/src/options.rs b/src/options.rs
+index 26f7f78..66bbb5b 100644
+--- a/src/options.rs
++++ b/src/options.rs
+@@ -1035,10 +1035,10 @@ impl Column {
+ 
+     /// A flat, single-string fallback for contexts that only show one name per column
+     /// (header/metadata listings) -- for a plain rename (`KeySegment::Simple`) this is
+-    /// the whole story; for a nested `key`, see `KeySegment`'s own `Display` impl for what
+-    /// this collapses to.
++    /// the whole story; for a nested `key` it is the dotted path through any `Object`
++    /// levels (`"geo.lat"`), see `KeySegment::to_path`.
+     pub fn key_name(&self) -> String {
+-        self.key.as_ref().map(|k| k.to_string()).unwrap_or_default()
++        self.key.as_ref().map(|k| k.to_path()).unwrap_or_default()
+     }
+ 
+     pub fn source_key_name(&self) -> String {
+-- 
+2.43.0
+
