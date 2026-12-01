@@ -4,7 +4,7 @@ use clap::Parser;
 use spreadsheet_to_json::heck::ToSnakeCase;
 use spreadsheet_to_json::serde_json::{Number, Value};
 use spreadsheet_to_json::{FieldNameMode, KeySegment};
-use spreadsheet_to_json::{is_truthy::*, options::{Column, DateTimeMode, EmptyOutput, OptionSet}, Format, ReadMode};
+use spreadsheet_to_json::{is_truthy::*, options::{Column, Combine, CombineMode, DateTimeMode, EmptyOutput, Mismatch, OptionSet}, Format, ReadMode};
 use simple_string_patterns::{SimpleMatch, StripCharacters};
 use to_segments::ToSegments;
 
@@ -150,6 +150,15 @@ pub struct Args {
       an empty string stays; \"[keep]\" writes it even where -X/--exclude-null would \
       drop it. -X also passes by any column that has a default. A dotted new_key nests the value, e.g. \
       \"lat:geo.lat,lng:geo.lng\" yields {\"geo\": {\"lat\": ..., \"lng\": ...}}. \
+      Columns named with \"+\" between them are read as one field: \
+      \"day+start:starts_at|datetime\" makes one datetime of a date column and a time \
+      column, and \"first+last:name\" joins text with a space (\"|join(, )\" after the \
+      format changes what goes between, \"|keep_empty\" keeps the place of empty cells, \
+      \"|keep_sources\" leaves the joined columns in the row). In a number or true/false \
+      column, \"|strict\" after the format stops text being read as a value, \
+      \"|notes=key\" sends such text to another field and \"|range=key\" sends two \
+      numbers such as \"200-400\" to another field as a list, e.g. \
+      \"population|int|notes=pop_notes|range=pop_range\". \
       An entry starting with \"-\" suppresses that \
       column outright, e.g. \"-colour\" (matched against the natural header key, or the \
       A1 letter/R1C1 number in --a1/--r1c1 mode -- \"-d\" or \"-4\"); \
@@ -339,6 +348,65 @@ pub type PendingSuppression = String;
 /// concrete columns until the real headers (and their positions) are known.
 pub type PendingRangeSuppression = (String, String);
 
+/// The words a --keys entry may carry after its format, beside a default: how a column
+/// joined from several (`"first+last:name"`) is put together, and what happens to a
+/// cell that is not of the column's type.
+#[derive(Debug, Default)]
+struct EntryOptions {
+    /// `join(, )`: what goes between the joined cells
+    separator: Option<String>,
+    /// `keep_empty`: empty cells keep their place in the joined text
+    keep_empty: bool,
+    /// `keep_sources`: the joined columns stay in the row as fields of their own
+    keep_sources: bool,
+    /// `strict`: text in a number or boolean column is not read as a value
+    strict: bool,
+    /// `notes=key`: where such text goes
+    notes: Option<String>,
+    /// `range=key`: where a range of two numbers ("200-400") goes
+    range: Option<String>,
+}
+
+/// Formats a mismatched cell can be told apart in: the ones cast to a number or a
+/// boolean (the library's own `Column::reads_strictly`).
+fn takes_mismatch(fmt: &Format) -> bool {
+    matches!(fmt, Format::Integer | Format::Decimal(_) | Format::Float | Format::Boolean | Format::Truthy | Format::TruthyCustom(_))
+}
+
+/// Formats that make a joined column a date and a time read as one datetime.
+fn is_datetime_format(fmt: &Format) -> bool {
+    matches!(fmt, Format::Date | Format::DateTime | Format::DateTimeSimple | Format::Time | Format::Hm | Format::DateTimeCustom(_))
+}
+
+/// A target field name from --keys as the path of keys it is written under.
+fn target_path_of(name: &str) -> Vec<String> {
+    name.split('.').map(|s| s.trim().to_snake_case()).collect()
+}
+
+/// Two entries cannot write to the same place in a row: "lat:geo,lng:geo.lng" needs geo
+/// to be both a value and an object, and "lat:geo.lat,lng:geo.lat" names one nested
+/// field twice. Either way one column's values would be overwritten without a word, so
+/// it is refused. (Two plain targets with the same name are left alone: the library
+/// tells those apart with a suffix.)
+fn claim_target(claimed: &mut Vec<(Vec<String>, String)>, target_path: Vec<String>, entry: &str) -> Result<(), String> {
+    for (other_path, other_entry) in claimed.iter() {
+        let shared = other_path.len().min(target_path.len());
+        if other_path[..shared] != target_path[..shared] {
+            continue;
+        }
+        if other_path.len() == target_path.len() {
+            if shared > 1 {
+                return Err(format!("invalid --keys entry '{}': '{}' is already the target of '{}'", entry, target_path.join("."), other_entry));
+            }
+        } else {
+            let (value, object) = if other_path.len() < target_path.len() { (other_path, &target_path) } else { (&target_path, other_path) };
+            return Err(format!("invalid --keys entries '{}' and '{}': '{}' cannot be both a value and the object holding '{}'", other_entry, entry, value.join("."), object.join(".")));
+        }
+    }
+    claimed.push((target_path, entry.to_string()));
+    Ok(())
+}
+
 /// Splits `s` on `sep`, but never on a `sep` occurrence found inside a parenthesised
 /// group. `--keys` already uses `,` to separate entries and `|` to separate
 /// source_key/format/default within one entry -- but a `Format::Array` spec can carry a
@@ -402,6 +470,8 @@ impl FromArgs for OptionSet {
     let mut pending_suppressions: Vec<String> = vec![];
     if let Some(k_string) = args.keys.clone() {
       let split_parts = split_top_level(&k_string, ',');
+      let mut target_paths: Vec<(Vec<String>, String)> = vec![];
+      let mut joined_text_keys: Vec<String> = vec![];
       for ck in split_parts {
         // split_top_level (not to_parts/to_segments) is required throughout here:
         // to_segments collapses empty segments (e.g. "weight_kg||0" would lose the empty
@@ -442,10 +512,18 @@ impl FromArgs for OptionSet {
           pending_key_patterns.push((raw_source.to_string(), raw_target.to_string(), fmt, empty_output_of(pipe_parts.get(2)).unwrap_or_default()));
           continue;
         }
-        let source_key = Some(raw_source.to_snake_case()).filter(|s| !s.is_empty());
+        // "date+time:starts_at" joins columns: the first is the one the result is
+        // written under (unless renamed), the rest are joined onto it in order and
+        // leave the row
+        let mut sources = raw_source.split('+').map(|s| s.to_snake_case());
+        let source_key = sources.next().filter(|s| !s.is_empty());
+        let joined_keys: Vec<String> = sources.collect();
         let Some(source_key) = source_key else {
           continue;
         };
+        if joined_keys.iter().any(|k| k.is_empty()) {
+          return Err(format!("invalid --keys entry '{}': a column name is missing beside a '+'", ck.trim()));
+        }
         let raw_target = key_sub_parts.get(1)
           .map(|s| s.trim())
           .filter(|s| !s.is_empty());
@@ -462,14 +540,87 @@ impl FromArgs for OptionSet {
         let new_key = raw_target
           .filter(|_| nested_key.is_none())
           .map(|s| s.to_snake_case());
-        let fmt = pipe_parts.get(1)
+        let target_path: Vec<String> = match &nested_key {
+          Some(segment) => segment.to_path().split('.').map(|s| s.to_string()).collect(),
+          None => vec![new_key.clone().unwrap_or_else(|| source_key.clone())],
+        };
+        claim_target(&mut target_paths, target_path, ck.trim())?;
+        let format_slot = pipe_parts.get(1).map(|s| s.trim()).filter(|s| !s.is_empty());
+        let mut fmt = format_slot
           .map(|s| Format::from_str(s).unwrap_or(Format::Auto))
           .unwrap_or(Format::Auto);
+        // joined text is the cells as they are written, unless a format says otherwise
+        if !joined_keys.is_empty() && format_slot.is_none() {
+          fmt = Format::Text;
+        }
+        // After the format come a default and, in any order, the words in EntryOptions.
+        // The joining words only mean anything in an entry that joins columns, and
+        // "strict" in a column cast to a number or a boolean, so anywhere else they
+        // are still an ordinary default.
+        let mut entry_options = EntryOptions::default();
+        let mut default_slot: Option<&String> = None;
+        for slot in pipe_parts.iter().skip(2) {
+          let word = slot.trim();
+          let joining = !joined_keys.is_empty();
+          if joining && word == "keep_empty" {
+            entry_options.keep_empty = true;
+          } else if joining && word == "keep_sources" {
+            entry_options.keep_sources = true;
+          } else if let Some(separator) = word.strip_prefix("join(").and_then(|rest| rest.strip_suffix(')')).filter(|_| joining) {
+            entry_options.separator = Some(separator.to_string());
+          } else if word == "strict" && takes_mismatch(&fmt) {
+            entry_options.strict = true;
+          } else if let Some(key) = word.strip_prefix("notes=") {
+            entry_options.notes = Some(key.trim().to_string());
+          } else if let Some(key) = word.strip_prefix("range=") {
+            entry_options.range = Some(key.trim().to_string());
+          } else if default_slot.is_none() {
+            default_slot = Some(slot);
+          } else {
+            return Err(format!("invalid --keys entry '{}': '{}' is not an option, and the default is already '{}'", ck.trim(), word, default_slot.map(|s| s.trim()).unwrap_or_default()));
+          }
+        }
+        let mismatch = if entry_options.strict || entry_options.notes.is_some() || entry_options.range.is_some() {
+          if !takes_mismatch(&fmt) {
+            return Err(format!("invalid --keys entry '{}': notes= and range= need a number or boolean format, e.g. \"population|int|notes=pop_notes\"", ck.trim()));
+          }
+          let mut mismatch = Mismatch::strict();
+          for (name, key, slot) in [("notes", &entry_options.notes, &mut mismatch.notes), ("range", &entry_options.range, &mut mismatch.range)] {
+            let Some(key) = key else { continue };
+            *slot = Some(KeySegment::from_dot_path_with(key, |s| s.to_snake_case()).ok_or_else(|| {
+              format!("invalid --keys entry '{}': {}= needs a field name, e.g. \"{}=pop_{}\"", ck.trim(), name, name, name)
+            })?);
+            claim_target(&mut target_paths, target_path_of(key), ck.trim())?;
+          }
+          Some(mismatch)
+        } else {
+          None
+        };
+        let combine = if joined_keys.is_empty() {
+          None
+        } else {
+          let with: Vec<&str> = joined_keys.iter().map(|k| k.as_str()).collect();
+          let mode = if is_datetime_format(&fmt) {
+            if with.len() > 1 {
+              return Err(format!("invalid --keys entry '{}': a date and a time are two columns, not {}", ck.trim(), with.len() + 1));
+            }
+            if entry_options.separator.is_some() || entry_options.keep_empty {
+              return Err(format!("invalid --keys entry '{}': join(...) and keep_empty are for joining text, not a date and a time", ck.trim()));
+            }
+            CombineMode::DateTime
+          } else {
+            CombineMode::Text {
+              separator: entry_options.separator.as_deref().unwrap_or(" ").into(),
+              skip_empty: !entry_options.keep_empty,
+            }
+          };
+          Some(Combine::new(&with, mode).keep_sources(entry_options.keep_sources))
+        };
         // "[skip]", "[omit]" or "[keep]" in the default slot say what to do where the
         // column is empty, in place of a value to fall back on
-        let empty_output = empty_output_of(pipe_parts.get(2));
+        let empty_output = empty_output_of(default_slot);
         let mut default_val = None;
-        if let Some(def_val) = pipe_parts.get(2).filter(|s| !s.is_empty() && empty_output.is_none()) {
+        if let Some(def_val) = default_slot.filter(|s| !s.is_empty() && empty_output.is_none()) {
           default_val = match fmt {
             Format::Integer => {
               let parsed = i128::from_str(def_val).map_err(|_| {
@@ -491,7 +642,23 @@ impl FromArgs for OptionSet {
         if nested_key.is_some() {
           column.key = nested_key;
         }
+        if let Some(mismatch) = mismatch {
+          column = column.set_mismatch(mismatch);
+        }
+        if let Some(combine) = combine {
+          // the joined cells are read as written too ("020", "1.50"), unless the
+          // columns stay in the row or have an entry of their own
+          if matches!(combine.mode, CombineMode::Text { .. }) && !combine.keep_sources {
+            joined_text_keys.extend(joined_keys.iter().cloned());
+          }
+          column = column.set_combine(combine);
+        }
         columns.push(column);
+      }
+      for key in joined_text_keys {
+        if !columns.iter().any(|c| c.source_key_name() == key) {
+          columns.push(Column::from_source_key_with_format(&key, None, Format::Text, None, DateTimeMode::Full, false));
+        }
       }
     }
 

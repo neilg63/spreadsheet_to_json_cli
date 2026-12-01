@@ -1171,6 +1171,118 @@ fn keys_dotted_target_with_empty_segment_reports_error() {
 }
 
 #[test]
+fn keys_dotted_targets_that_clash_report_an_error_instead_of_dropping_a_column() {
+    let path = write_csv("keys_dotted_clash.csv", "name,lat,lng\nLittleton,53.1,-1.9\n");
+    for (bad, expected) in [
+        ("lat:geo,lng:geo.lng", "both a value and the object"),
+        ("lat:geo.lat,lng:geo", "both a value and the object"),
+        ("lat:geo.lat,lng:geo.lat.x", "both a value and the object"),
+        ("lat|float,lng:lat.lng", "both a value and the object"),
+        ("lat:geo.lat,lng:Geo.Lat", "already the target"),
+    ] {
+        let out = run(&["-jr", "--keys", bad, path.to_str().unwrap()]);
+        assert!(!out.status.success(), "{bad} should fail");
+        assert!(stderr(&out).contains(expected) || stdout(&out).contains(expected), "{bad}: {}", stderr(&out));
+    }
+    // Neighbours under one object, and names that merely start alike, are fine.
+    let out = run(&["-jr", "--keys", "lat:geo.lat,lng:geo.lng,name:geo_name", path.to_str().unwrap()]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let v = parse_json(&stdout(&out));
+    assert_eq!(v[0], serde_json::json!({"geo_name": "Littleton", "geo": {"lat": 53.1, "lng": -1.9}}));
+}
+
+// --- --keys joined columns ("a+b") and mismatch options ---
+
+#[test]
+fn keys_plus_joins_a_date_and_a_time_column_into_one_datetime() {
+    let path = write_csv(
+        "keys_join_datetime.csv",
+        "event,day,start\nLaunch,19/07/2026,2:30 PM\nOpen day,21/07/2026,\nUndated,,10:00\n",
+    );
+    let out = run(&["-jr", "--keys", "day+start:starts_at|datetime", path.to_str().unwrap()]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let v = parse_json(&stdout(&out));
+    assert_eq!(v[0], serde_json::json!({"event": "Launch", "starts_at": "2026-07-19T14:30:00.000Z"}));
+    assert_eq!(v[1]["starts_at"], "2026-07-21T00:00:00.000Z");
+    assert!(v[2]["starts_at"].is_null());
+    // the time column may be named first, and the format shapes the result
+    let out = run(&["-jr", "--keys", "start+day:starts_at|datetime-simple", path.to_str().unwrap()]);
+    let v = parse_json(&stdout(&out));
+    assert_eq!(v[0], serde_json::json!({"event": "Launch", "starts_at": "2026-07-19T14:30:00"}));
+    assert_eq!(v[1]["starts_at"], "2026-07-21T00:00:00");
+}
+
+#[test]
+fn keys_plus_joins_text_columns_with_a_separator_and_leaves_empty_cells_out() {
+    let path = write_csv(
+        "keys_join_text.csv",
+        "first,middle,last,code\nAda,,Lovelace,020\nAlan,M,Turing,7946\n",
+    );
+    let file = path.to_str().unwrap();
+    let rows = |keys: &str| {
+        let out = run(&["-jr", "--keys", keys, file]);
+        assert!(out.status.success(), "{keys}: {}", stderr(&out));
+        parse_json(&stdout(&out))
+    };
+    // a space by default, under the first column's name unless renamed
+    let v = rows("first+middle+last:full_name");
+    assert_eq!(v[0], serde_json::json!({"full_name": "Ada Lovelace", "code": "020"}));
+    assert_eq!(v[1]["full_name"], "Alan M Turing");
+    assert_eq!(rows("first+last")[0]["first"], "Ada Lovelace");
+    // join(...) may hold a comma or nothing at all; a dotted target nests
+    assert_eq!(rows("last+first:person.name|text|join(, )")[0]["person"]["name"], "Lovelace, Ada");
+    assert_eq!(rows("first+code:id|text|join()")[0]["id"], "Ada020");
+    // keep_empty holds each cell's place, keep_sources leaves the joined columns in
+    let v = rows("first+middle+last:full_name|text|join(-)|keep_empty|keep_sources");
+    assert_eq!(v[0], serde_json::json!({"full_name": "Ada--Lovelace", "middle": "", "last": "Lovelace", "code": "020"}));
+}
+
+#[test]
+fn keys_mismatch_options_send_text_in_a_number_column_elsewhere() {
+    let path = write_csv(
+        "keys_mismatch.csv",
+        "town,population\nA,2400\nB,unknown\nC,200-400\nD,\"1,250\"\n",
+    );
+    let file = path.to_str().unwrap();
+    let out = run(&["-jr", "--keys", "population:pop|int|notes=pop_notes|range=stats.pop_range", file]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let v = parse_json(&stdout(&out));
+    assert_eq!(v[0], serde_json::json!({"town": "A", "pop": 2400}));
+    assert_eq!(v[1], serde_json::json!({"town": "B", "pop": null, "pop_notes": "unknown"}));
+    assert_eq!(v[2], serde_json::json!({"town": "C", "pop": null, "stats": {"pop_range": [200, 400]}}));
+    assert_eq!(v[3]["pop"], 1250);
+    // strict alone, beside a default; with a filter it leaves the invalid rows out
+    let out = run(&["-jr", "--keys", "population:pop|int|0|strict", file]);
+    let v = parse_json(&stdout(&out));
+    assert_eq!(v[1], serde_json::json!({"town": "B", "pop": 0}));
+    let out = run(&["-jr", "--keys", "population:pop|int|strict", "--filter", "pop >= 0", file]);
+    let v = parse_json(&stdout(&out));
+    let towns: Vec<&str> = v.as_array().unwrap().iter().map(|r| r["town"].as_str().unwrap()).collect();
+    assert_eq!(towns, ["A", "D"]);
+    // in a text column "strict" is still just a default
+    let out = run(&["-jr", "--keys", "population|text|strict", file]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+}
+
+#[test]
+fn keys_join_and_mismatch_options_report_what_is_wrong() {
+    let path = write_csv("keys_join_errors.csv", "name,day,start,code,population\nA,2026-07-19,10:00,1,5\n");
+    for (bad, expected) in [
+        ("day+start+code|datetime", "two columns"),
+        ("day+start|datetime|join(-)", "joining text"),
+        ("day+:when", "missing beside a '+'"),
+        ("population|text|notes=pop_notes", "number or boolean format"),
+        ("population|int|notes=", "needs a field name"),
+        ("population|int|notes=name.x,name", "both a value and the object"),
+        ("population|int|0|5", "default is already"),
+    ] {
+        let out = run(&["-jr", "--keys", bad, path.to_str().unwrap()]);
+        assert!(!out.status.success(), "{bad} should fail");
+        assert!(stderr(&out).contains(expected) || stdout(&out).contains(expected), "{bad}: {}{}", stderr(&out), stdout(&out));
+    }
+}
+
+#[test]
 fn keys_pattern_plain_array_merges_sequential_columns() {
     let path = write_csv(
         "keys_pattern_plain_array.csv",

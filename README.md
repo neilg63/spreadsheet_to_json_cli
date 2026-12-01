@@ -77,7 +77,9 @@ ordinary rename, and the usual `|format[|default]` suffix still applies
 (`lat:geo.lat|float`). The nested field is addressable by the same path in
 `--filter` (`"geo.lat > 52"`) and `--skip-cols` (`geo.lng`), and is listed by its
 full path in the `fields` metadata. An empty segment (`geo.`, `.lat`, `geo..lat`) is
-an error.
+an error. So are two entries that would write to the same place: one name used
+as both a value and an object (`lat:geo,lng:geo.lng`), or the same nested path given
+twice (`lat:geo.lat,lng:geo.lat`).
 
 Beyond simple renames (`--keys "old:new"`), `--keys` understands three placeholder
 patterns for merging a run of similarly-named columns into one nested field --
@@ -233,6 +235,83 @@ the underlying library), not a placeholder pattern -- no `[name]`/`{name}` captu
 involved, and it can be freely mixed with renames, other overrides, and placeholder
 patterns in the same comma-separated `--keys` value.
 
+### Splitting one column into named parts <a id="splitting-one-column-into-named-parts"></a>
+
+Where each piece of a delimited cell means something different, name the pieces in
+curly brackets and the cell becomes an object instead of a list:
+
+```sh
+spread-cli screens.csv -rj --keys "size|int{width height}(x)"
+# "1024x800"  ->  "size": {"width": 1024, "height": 800}
+```
+
+The names are separated by spaces (a comma would end the `--keys` entry), and the
+separator goes in parentheses as it does for an array (`,` if left out). The last name
+takes whatever is left of the cell, so `"name|text{first last}( )"` reads
+`Ada King Lovelace` as `first: "Ada"`, `last: "King Lovelace"`; a name with no piece
+is `null`.
+
+### Joining columns (`a+b`) <a id="joining-columns"></a>
+
+Name several columns with `+` between them and they are read as one field. It is
+written under the first column's name, or the name after `:`, and the other columns
+leave the row.
+
+```sh
+# a date column and a time column as one datetime
+spread-cli events.csv -rj --keys "day+start:starts_at|datetime"
+# "19/07/2026", "2:30 PM"  ->  "starts_at": "2026-07-19T14:30:00.000Z"
+
+# text columns, a space between them
+spread-cli people.csv -rj --keys "first+middle+last:full_name"
+# "Ada", "", "Lovelace"  ->  "full_name": "Ada Lovelace"
+```
+
+With a date or time format (`date`, `datetime`, `datetime-simple`, `time`, `hm`) the
+two columns are a date and a time. Either may come first; a date with no time is
+midnight, and a time with no date is `null`. With any other format, or none, the
+cells are joined as text, and these words may follow the format, each after a `|`:
+
+| Word | Effect |
+|---|---|
+| `join(, )` | what goes between the cells, in place of a space; `join()` joins them directly |
+| `keep_empty` | empty cells keep their place (`Ada--Lovelace`), where normally they are left out |
+| `keep_sources` | the joined columns stay in the row as fields of their own too |
+
+```sh
+spread-cli people.csv -rj --keys "last+first:person.name|text|join(, )"
+# -> "person": {"name": "Lovelace, Ada"}
+```
+
+### Cells that are not of the column's type <a id="cells-that-are-not-of-the-columns-type"></a>
+
+A column cast to a number or to true/false usually makes the best of what it finds.
+Three words after the format (and after the default, if there is one) make it strict
+instead: a cell has to be a number from end to end, and one that is not leaves the
+field `null`, or at its default.
+
+| Word | Effect |
+|---|---|
+| `strict` | text that is not a number is not read as one |
+| `notes=key` | strict, and the text goes to the field `key` |
+| `range=key` | strict, and two numbers (`200-400`, `200 to 400`) go to the field `key` as a list |
+
+```sh
+spread-cli towns.csv -rj --keys "population:pop|int|notes=pop_notes|range=pop_range"
+# 2400      ->  {"pop": 2400}
+# unknown   ->  {"pop": null, "pop_notes": "unknown"}
+# 200-400   ->  {"pop": null, "pop_range": [200, 400]}
+```
+
+`notes` and `range` are only written in the rows that need them, and may be dotted
+paths (`range=stats.pop_range`). With `notes` alone a range is kept there as text.
+To leave out the rows that have no valid number, make the column strict and filter on
+it:
+
+```sh
+spread-cli towns.csv -rj --keys "population:pop|int|strict" --filter "pop >= 0"
+```
+
 ## Filtering rows (`--filter`) <a id="filtering-rows-filter"></a>
 
 Drop rows that don't match a SQL-like boolean expression, evaluated against each row's
@@ -299,6 +378,9 @@ spread-cli products.csv -rj --keys "size_{x}:size.{x}" --filter "size.width < 10
   - `--keys "start_date:start|date"` also renames it to `start`
   - `--keys "start_date:start|date,total_price:total"` mixes several overrides in one value
   - `--keys "lat:geo.lat,lng:geo.lng"` nests both columns into one `geo` object -- see [Nesting named columns](#nesting-named-columns)
+  - `--keys "day+start:starts_at|datetime"` reads a date column and a time column as one datetime, and `--keys "first+last:name"` joins text columns -- see [Joining columns](#joining-columns)
+  - `--keys "size|int{width height}(x)"` splits `1024x800` into `{"width": 1024, "height": 800}` -- see [Splitting one column into named parts](#splitting-one-column-into-named-parts)
+  - `--keys "population|int|notes=pop_notes"` keeps text found in a number column in a field of its own -- see [Cells that are not of the column's type](#cells-that-are-not-of-the-columns-type)
   - `date` is one of several date/time format codes -- see the table under `--date-only` below
   - three words in square brackets go where the default goes, to say what happens where the column is empty in place of filling it:
     - `--keys "max_height|d6|[skip]"` leaves `max_height` out of any row where the cell is not a number, and `--keys "code|text|[skip]"` leaves `code` out where it is blank. What counts as empty follows the format: a number or true/false column is empty unless the cell reads as one (blank and `n/a` alike), any other column when it is null or an empty string

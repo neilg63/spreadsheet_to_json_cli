@@ -28,3 +28,6 @@ serde_json = "1.0"
 strip = true
 lto = true
 codegen-units = 1
+
+[patch.crates-io]
+spreadsheet-to-json = { path = "../spreadsheet_to_json" }
